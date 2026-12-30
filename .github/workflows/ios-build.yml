@@ -20,25 +20,115 @@ jobs:
       - name: Detect Xcode project and scheme
         id: detect
         run: |
-          set -e
-          # Ищем .xcodeproj (если несколько — берём первый)
-          PROJECT=$(ls -d *.xcodeproj 2>/dev/null | head -n1)
-          if [ -z "$PROJECT" ]; then
-            echo "::error::Не найден .xcodeproj в корне репозитория"
+          set -euo pipefail
+          PROJECT="FakeDopamine.xcodeproj"
+          SCHEME="FakeDopamine"
+          if [ ! -d "$PROJECT" ]; then
+            echo "::error::FakeDopamine.xcodeproj not found at repository root"
             exit 1
           fi
-          PROJECT_NAME=$(basename "$PROJECT" .xcodeproj)
-          echo "project=$PROJECT" >> $GITHUB_OUTPUT
-          echo "project_name=$PROJECT_NAME" >> $GITHUB_OUTPUT
-
-          # Получаем список схем и берём первую (обычно совпадает с именем проекта)
-          SCHEME=$(xcodebuild -list -project "$PROJECT" -json 2>/dev/null \
-            | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['project']['schemes'][0])")
-          echo "scheme=$SCHEME" >> $GITHUB_OUTPUT
+          if ! xcodebuild -list -project "$PROJECT" -json | python3 -c 'import sys, json; schemes = json.load(sys.stdin)["project"]["schemes"]; sys.exit(0 if "FakeDopamine" in schemes else 1)'; then
+            echo "::error::Shared scheme FakeDopamine not found in $PROJECT"
+            xcodebuild -list -project "$PROJECT"
+            exit 1
+          fi
+          echo "project=$PROJECT" >> "$GITHUB_OUTPUT"
+          echo "scheme=$SCHEME" >> "$GITHUB_OUTPUT"
           echo "Detected project: $PROJECT, scheme: $SCHEME"
+
+      - name: Verify project file references exist
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, sys
+
+          root = os.getcwd()
+          pbx_path = os.path.join(root, "FakeDopamine.xcodeproj", "project.pbxproj")
+          pbx = open(pbx_path, encoding="utf-8").read()
+
+          groups = {}
+          for ident, body in re.findall(
+              r"(\w+)(?: /\* [^*]+ \*/)? = \{\n\t\t\tisa = PBXGroup;\n(.*?)\n\t\t\};",
+              pbx,
+              re.S,
+          ):
+              children = re.search(r"children = \((.*?)\);", body, re.S)
+              path = re.search(r"path = (\"[^\"]+\"|[^;]+);", body)
+              groups[ident] = {
+                  "children": re.findall(r"(\w+)", children.group(1) if children else ""),
+                  "path": path.group(1).strip('"') if path else "",
+              }
+
+          variants = {}
+          for ident, body in re.findall(
+              r"(\w+)(?: /\* [^*]+ \*/)? = \{\n\t\t\tisa = PBXVariantGroup;\n(.*?)\n\t\t\};",
+              pbx,
+              re.S,
+          ):
+              children = re.search(r"children = \((.*?)\);", body, re.S)
+              variants[ident] = re.findall(r"(\w+)", children.group(1) if children else "")
+
+          parent = {}
+          for gid, group in groups.items():
+              for child in group["children"]:
+                  parent[child] = gid
+          for vid, children in variants.items():
+              for child in children:
+                  parent[child] = vid
+                  parent.setdefault(vid, parent.get(vid))
+
+          file_refs = {}
+          for ident, body in re.findall(
+              r"(\w+) /\* [^*]+ \*/ = \{isa = PBXFileReference;([^}]+)\};",
+              pbx,
+          ):
+              path = re.search(r"path = (\"[^\"]+\"|[^;]+);", body)
+              tree = re.search(r"sourceTree = (\"[^\"]+\"|[^;]+);", body)
+              file_refs[ident] = {
+                  "path": path.group(1).strip('"') if path else "",
+                  "tree": tree.group(1).strip('"') if tree else "",
+              }
+
+          def resolve(ident):
+              ref = file_refs[ident]
+              if ref["tree"] in ("SDKROOT", "BUILT_PRODUCTS_DIR"):
+                  return None
+              parts = [ref["path"]] if ref["path"] else []
+              current = ident
+              seen = set()
+              while current in parent and current not in seen:
+                  seen.add(current)
+                  current = parent[current]
+                  group = groups.get(current)
+                  if group and group["path"]:
+                      parts.append(group["path"])
+              parts.reverse()
+              return os.path.join(root, *parts) if parts else None
+
+          missing = []
+          unparented = []
+          for ident, ref in file_refs.items():
+              if ref["tree"] in ("SDKROOT", "BUILT_PRODUCTS_DIR"):
+                  continue
+              resolved = resolve(ident)
+              if ident not in parent:
+                  unparented.append(ref["path"] or ident)
+                  continue
+              if resolved and not os.path.exists(resolved):
+                  missing.append(resolved)
+
+          if unparented or missing:
+              for item in unparented:
+                  print(f"::error::Unparented Xcode file reference: {item}")
+              for item in missing:
+                  print(f"::error::Missing Xcode file: {item}")
+              sys.exit(1)
+          print(f"Verified {len(file_refs)} Xcode file references")
+          PY
 
       - name: Build unsigned archive for iOS
         run: |
+          set -euo pipefail
           xcodebuild archive \
             -project "${{ steps.detect.outputs.project }}" \
             -scheme "${{ steps.detect.outputs.scheme }}" \
@@ -49,14 +139,16 @@ jobs:
             -derivedDataPath "$RUNNER_TEMP/DerivedData" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY=""
+            CODE_SIGN_IDENTITY="" \
+            SKIP_INSTALL=NO \
+            ONLY_ACTIVE_ARCH=NO
 
       - name: Package into .ipa
         run: |
-          set -e
+          set -euo pipefail
           APP_PATH=$(find "$RUNNER_TEMP/App.xcarchive/Products/Applications" -maxdepth 1 -name "*.app" | head -n1)
           if [ -z "$APP_PATH" ]; then
-            echo "::error::.app не найден в архиве"
+            echo "::error::.app not found in archive"
             exit 1
           fi
           APP_NAME=$(basename "$APP_PATH" .app)
@@ -64,7 +156,7 @@ jobs:
           cp -R "$APP_PATH" "$RUNNER_TEMP/Payload/"
           cd "$RUNNER_TEMP"
           zip -r "${APP_NAME}.ipa" Payload/
-          echo "IPA_PATH=$RUNNER_TEMP/${APP_NAME}.ipa" >> $GITHUB_ENV
+          echo "IPA_PATH=$RUNNER_TEMP/${APP_NAME}.ipa" >> "$GITHUB_ENV"
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
